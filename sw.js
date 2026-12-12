@@ -1,5 +1,5 @@
 // Bump CACHE on every release, or installed users keep the old shell forever.
-const CACHE = 'beat-pad-v3';
+const CACHE = 'beat-pad-v4';
 
 // Downloaded sample packs live in their own cache that release bumps do NOT
 // evict. Re-downloading a pack the user already has would be rude, and on a
@@ -20,14 +20,19 @@ const ASSETS = [
   './js/app.js',
   './manifest.json',
   './icons/icon.svg',
+  './icons/icon-192.png',
+  './icons/icon-512.png',
 ];
 
 self.addEventListener('install', e => {
+  // If precaching fails (a flaky connection mid-update), the install must
+  // fail too. Swallowing the error would activate this worker anyway, and
+  // activate deletes the previous, complete cache: no offline app at all.
+  // Failing leaves the old worker in charge; the browser retries later.
   e.waitUntil(
     caches.open(CACHE)
       .then(c => c.addAll(ASSETS))
       .then(() => self.skipWaiting())
-      .catch(() => self.skipWaiting())
   );
 });
 

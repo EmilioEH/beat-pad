@@ -41,7 +41,19 @@ class Recorder {
 
   hit(voice, vel = 1) {
     if (this.state !== 'countin' && this.state !== 'recording') return;
-    this._hits.push({ voice, vel, time: this.seq.ctx.currentTime });
+    this._hits.push({ voice, vel, time: this.seq.ctx.currentTime - this._latency() });
+  }
+
+  /**
+   * How far behind the audio clock the speaker is. A child plays along to
+   * what they *hear*, which is the scheduled time plus this — often 50-150 ms
+   * on Android — so uncorrected, every hit is stamped late and a tight beat
+   * quantizes a step behind where it was played.
+   */
+  _latency() {
+    const ctx = this.seq.ctx;
+    const l = (Number(ctx.baseLatency) || 0) + (Number(ctx.outputLatency) || 0);
+    return Math.max(0, Math.min(0.3, l));
   }
 
   /** Called by the sequencer every time the pattern wraps to step 0. */
@@ -52,7 +64,9 @@ class Recorder {
     }
     if (this.state === 'countin') {
       // Keep hits landing just before the downbeat — they belong to step 0.
-      const cutoff = this.seq.ctx.currentTime - this.seq.stepDuration() / 2;
+      // Measured from the downbeat itself, not from when the screen got
+      // round to noticing it.
+      const cutoff = this.seq.loopStart - this.seq.stepDuration() / 2;
       this._hits = this._hits.filter(h => h.time >= cutoff);
       this._setState('recording');
       return;

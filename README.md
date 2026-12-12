@@ -51,3 +51,10 @@ node tests/run.js
 
 Drives the app in headless Chromium and measures the actual rendered audio, not
 just the UI. See [`docs/design.md`](docs/design.md) for how it works and why.
+
+```
+node tests/unit.js
+```
+
+Plain node, no browser: the clock and lifecycle logic (stalls, hidden tabs,
+tempo changes, speaker latency, stopping) against a fake AudioContext.

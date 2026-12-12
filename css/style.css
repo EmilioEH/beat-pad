@@ -64,6 +64,7 @@ body{
   cursor:pointer;display:flex;align-items:center;justify-content:center;
   transition:transform .07s ease,box-shadow .07s ease,background .15s ease;
   flex-shrink:0;
+  touch-action:none;   /* press-and-hold buttons must survive a slight drift */
 }
 .ctl .glyph{font-size:clamp(19px,5.4vw,26px);line-height:1;pointer-events:none}
 .ctl:active{transform:translateY(3px);box-shadow:0 1px 0 rgba(0,0,0,.32)}
@@ -157,7 +158,10 @@ body{
   color:rgba(255,255,255,.5);cursor:pointer;
   display:flex;flex-direction:column;align-items:center;justify-content:center;gap:1px;
   transition:transform .07s ease,box-shadow .12s ease,background .18s ease,color .18s ease;
-  touch-action:manipulation;
+  /* An instrument surface, not a page: a finger that wiggles while holding a
+     pad (or two pads held at once, read as a pinch) must not turn into a
+     browser gesture, which cancels the pointer and kills the roll. */
+  touch-action:none;
 }
 .pad .face{font-size:clamp(28px,10vw,52px);line-height:1;pointer-events:none;
   filter:grayscale(.55) brightness(.8);transition:filter .18s ease}

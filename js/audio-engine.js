@@ -43,6 +43,10 @@ class AudioEngine {
     this._samples = new Map();  // 'packId:voice' -> { hard: [AudioBuffer], soft: [AudioBuffer] }
     this._rr = new Map();       // round-robin cursor per sample key
     this._trim = 1;
+
+    // Hits scheduled ahead of the clock, so a stop can take them back.
+    this._pending = [];         // { when, srcs: AudioScheduledSourceNode[] }
+    this._collect = null;       // sources created by the play() in progress
   }
 
   /** @param {BaseAudioContext} [ctx] supply one to render offline, e.g. in tests */
@@ -105,7 +109,9 @@ class AudioEngine {
   /** Browsers start the context suspended until a user gesture. */
   unlock() {
     if (!this.ctx || this.ctx.state === 'running') return Promise.resolve();
-    return this.ctx.resume();
+    // resume() can reject (or be refused outside a gesture); callers chain on
+    // this, so a rejection must not turn into an unhandled error.
+    return this.ctx.resume().catch(() => {});
   }
 
   get running() {
@@ -150,10 +156,51 @@ class AudioEngine {
     const v = Math.max(0, Math.min(1, vel));
     const jitter = spec.jitter === undefined ? DEFAULT_JITTER : spec.jitter;
 
-    for (const layer of spec.layers) {
-      const node = this._layer(layer, t, v, jitter, voice);
-      if (node) node.connect(this.voiceBus);
+    // Only hits booked for the future can be taken back; a live tap can't.
+    const ahead = when !== undefined && when > this.ctx.currentTime;
+    const srcs = ahead ? [] : null;
+    this._collect = srcs;
+    try {
+      for (const layer of spec.layers) {
+        const node = this._layer(layer, t, v, jitter, voice);
+        if (node) node.connect(this.voiceBus);
+      }
+    } finally {
+      this._collect = null;
     }
+    if (srcs && srcs.length) this._track(t, srcs);
+  }
+
+  /**
+   * Silence every hit that was scheduled but hasn't started yet. The
+   * sequencer books audio ahead of the clock, so without this a pause lets
+   * the next step or two still play, and a quick pause/play doubles them.
+   * Hits already sounding ring out naturally.
+   */
+  cancelScheduled() {
+    if (!this.ctx) return;
+    const now = this.ctx.currentTime;
+    for (const p of this._pending) {
+      if (p.when <= now) continue;
+      for (const s of p.srcs) {
+        try { s.stop(0); } catch (_) { /* already stopped */ }
+        try { s.disconnect(); } catch (_) { /* already gone */ }
+      }
+    }
+    this._pending = [];
+  }
+
+  _track(when, srcs) {
+    const now = this.ctx.currentTime;
+    // Anything already started can no longer be cancelled; drop it.
+    if (this._pending.length > 64) this._pending = this._pending.filter(p => p.when > now);
+    this._pending.push({ when, srcs });
+  }
+
+  /** Remember a source so the hit being built can be cancelled later. */
+  _own(src) {
+    if (this._collect) this._collect.push(src);
+    return src;
   }
 
   /** Reward sound: a short rising sparkle, not part of any pack. */
@@ -271,7 +318,7 @@ class AudioEngine {
 
   _osc(l, when, vel, jitter) {
     const ctx = this.ctx;
-    const o = ctx.createOscillator();
+    const o = this._own(ctx.createOscillator());
     o.type = l.wave || 'sine';
 
     const p = this._jit(jitter, 'pitch');
@@ -294,7 +341,7 @@ class AudioEngine {
 
   _noise(l, when, vel, jitter) {
     const buf = this._noiseBuffer();
-    const src = this.ctx.createBufferSource();
+    const src = this._own(this.ctx.createBufferSource());
     src.buffer = buf;
 
     const g = this._envelope(when, l.gain, l, vel, jitter);
@@ -319,7 +366,7 @@ class AudioEngine {
     sum.gain.value = 1 / Math.sqrt(ratios.length);
 
     for (const r of ratios) {
-      const o = ctx.createOscillator();
+      const o = this._own(ctx.createOscillator());
       o.type = 'square';
       o.frequency.value = base * r;
       o.connect(sum);
@@ -352,7 +399,7 @@ class AudioEngine {
     this._rr.set(key, cursor + 1);
     const buf = list[cursor];
 
-    const src = this.ctx.createBufferSource();
+    const src = this._own(this.ctx.createBufferSource());
     src.buffer = buf;
     src.playbackRate.value = (l.rate || 1) * this._jit(jitter, 'pitch');
 
