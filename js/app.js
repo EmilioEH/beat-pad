@@ -52,6 +52,7 @@ const state = {
   lastGroove: -1,
   undoSnapshot: null,
   hinted: false,
+  pendingPackId: null,   // a saved downloadable pack that hasn't arrived yet
 };
 
 const audio = new AudioEngine();
@@ -85,8 +86,25 @@ document.addEventListener('DOMContentLoaded', () => {
 
   if (state.hinted) $('#hint').classList.add('gone');
 
-  // Any first touch anywhere unlocks audio.
-  document.addEventListener('pointerdown', () => audio.unlock(), { once: true });
+  // Any touch anywhere (re)unlocks audio. Not just once: Android can suspend
+  // or interrupt the context later (a call, another app taking the speaker).
+  // And not just pointerdown: on a touchscreen the browser only counts the
+  // *release* as a user gesture, so a resume() on pointerdown alone is refused
+  // and the first tap is silent.
+  for (const ev of ['pointerdown', 'pointerup', 'touchend', 'keydown', 'click']) {
+    document.addEventListener(ev, () => { if (!audio.running) audio.unlock(); }, true);
+  }
+
+  // If the audio stops underneath a running loop, show it as stopped, so the
+  // next tap on ▶ starts it instead of "pausing" a loop that was silent.
+  audio.ctx.addEventListener('statechange', () => {
+    if (!audio.running && seq.isPlaying) seq.stop();
+  });
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') onHidden();
+  });
+  window.addEventListener('pagehide', onHidden);
 
   // Recorded pads and downloadable packs both arrive late and just add
   // themselves to the strip. Neither blocks the app from being playable.
@@ -94,8 +112,11 @@ document.addEventListener('DOMContentLoaded', () => {
     if (sampler.count) {
       buildPackStrip();
       // Saved recordings arrive after the first paint; if they belong to the
-      // pack already on screen, the pads need to pick them up.
-      if (state.packId === 'my') buildPads();
+      // pack already on screen, the engine and the pads need to pick them up.
+      if (state.packId === 'my') {
+        audio.setPack('my');
+        buildPads();
+      }
     }
     $('#clearSamples').hidden = sampler.count === 0;
   });
@@ -133,8 +154,32 @@ async function discoverSamplePacks() {
   for (const entry of index) {
     if (!entry || !entry.id) continue;
     const id = await loadSamplePack(audio, entry.id);
-    if (id) buildPackStrip();
+    if (!id) continue;
+    // The pack you had picked last time comes back once it has loaded,
+    // unless you've chosen another one in the meantime.
+    if (id === state.pendingPackId) {
+      state.pendingPackId = null;
+      applyPack(id, false);
+    } else {
+      buildPackStrip();
+    }
   }
+}
+
+/**
+ * The page is going away or into the background. A finger lifted while
+ * hidden never sends pointerup, the step lights stop drawing, and the app
+ * may be killed before a debounced save lands.
+ */
+function onHidden() {
+  for (const t of rollTimers.values()) clearTimeout(t);
+  rollTimers.clear();
+  if (seq) {
+    seq.stopAllRepeats();
+    $$('#padGrid .pad.rolling').forEach(el => el.classList.remove('rolling'));
+  }
+  if (rec && rec.active) rec.cancel();
+  if (saveTimer) saveNow();   // only a change still waiting to be written
 }
 
 /* ═══════════════════ PACKS ═══════════════════ */
@@ -157,6 +202,7 @@ function padLabel(voice) {
 function applyPack(id, persist) {
   if (!audio.setPack(id)) return;
   state.packId = id;
+  if (persist) state.pendingPackId = null;   // an explicit choice wins
   const p = pack();
 
   seq.setSwing(state.swing === null ? (p.swing || 0) : state.swing);
@@ -308,8 +354,16 @@ function padUp(voice, btn) {
 
 function hitPad(voice, el, event, vel = 0.85) {
   if (seq.isMuted(voice)) return;
-  if (audio.running) audio.play(voice, undefined, vel);
-  else audio.unlock().then(() => audio.play(voice, undefined, vel));
+  if (audio.running) {
+    audio.play(voice, undefined, vel);
+  } else {
+    // A resume that had to wait for a later gesture would otherwise play
+    // this hit late, stacked on top of whatever is tapped next.
+    const asked = performance.now();
+    audio.unlock().then(() => {
+      if (audio.running && performance.now() - asked < 250) audio.play(voice, undefined, vel);
+    });
+  }
 
   rec.hit(voice, vel);
   bumpPad(el, vel);
@@ -570,12 +624,17 @@ function setSampleMode(on) {
   }
 }
 
+let sampling = false;
+
 async function sampleInto(voice) {
   if (!sampler.supported) {
     toast('No microphone here');
     return;
   }
-  if (sampler.recording) return;
+  // Set before the first await: a quick second tap would otherwise start a
+  // second recording and report the first one as having failed.
+  if (sampling || sampler.recording) return;
+  sampling = true;
 
   // The microphone would otherwise record the app's own drums.
   if (seq.isPlaying) seq.stop();
@@ -588,8 +647,12 @@ async function sampleInto(voice) {
   try {
     await audio.unlock();
     await sampler.record(voice);
-    if (state.packId !== 'my') applyPack('my', true);
-    else buildPads();
+    if (state.packId !== 'my') {
+      applyPack('my', true);
+    } else {
+      audio.setPack('my');   // the engine holds a resolved copy of the pack
+      buildPads();
+    }
     buildPackStrip();
     $('#clearSamples').hidden = false;
     toast('Got it!');
@@ -602,6 +665,7 @@ async function sampleInto(voice) {
         : why === 'unsupported' ? 'No microphone here'
         : "That didn't work — try again");
   } finally {
+    sampling = false;
     if (el) el.classList.remove('listening');
     refreshPadLights();
   }
@@ -730,6 +794,7 @@ function wireSequencer() {
     b.querySelector('.glyph').textContent = playing ? '⏸' : '▶';
     b.setAttribute('aria-label', playing ? 'Pause' : 'Play');
     if (!playing) {
+      audio.cancelScheduled();
       lightStep(-1);
       $$('#beatMaker .mcell').forEach(c => c.classList.remove('current'));
       if (rec.active) rec.cancel();
@@ -920,23 +985,28 @@ let saveTimer = null;
 
 function save() {
   clearTimeout(saveTimer);
-  saveTimer = setTimeout(() => {
-    try {
-      localStorage.setItem(STORE_KEY, JSON.stringify({
-        v: 3,
-        banks: seq.snapshotAll(),
-        bank: seq.bank,
-        muted: Array.from(seq.muted),
-        packId: state.packId,
-        speed: state.speed,
-        swing: state.swing,
-        mode: state.mode,
-        volume: state.volume,
-      }));
-    } catch (_) {
-      // Private mode or a full quota — the app still works, just forgetfully.
-    }
-  }, 300);
+  saveTimer = setTimeout(saveNow, 300);
+}
+
+function saveNow() {
+  clearTimeout(saveTimer);
+  saveTimer = null;
+  try {
+    localStorage.setItem(STORE_KEY, JSON.stringify({
+      v: 3,
+      banks: seq.snapshotAll(),
+      bank: seq.bank,
+      muted: Array.from(seq.muted),
+      // Still downloading? Keep remembering it rather than saving the fallback.
+      packId: state.pendingPackId || state.packId,
+      speed: state.speed,
+      swing: state.swing,
+      mode: state.mode,
+      volume: state.volume,
+    }));
+  } catch (_) {
+    // Private mode or a full quota — the app still works, just forgetfully.
+  }
 }
 
 function loadSaved() {
@@ -957,6 +1027,8 @@ function loadSaved() {
   if (Array.isArray(data.muted)) for (const v of data.muted) seq.muted.add(v);
 
   if (data.packId && PACKS[data.packId]) state.packId = data.packId;
+  // A downloaded pack (Real Kit) isn't in PACKS until it loads after boot.
+  else if (typeof data.packId === 'string' && data.packId) state.pendingPackId = data.packId;
   if (Number.isInteger(data.speed) && SPEEDS[data.speed]) state.speed = data.speed;
   if (data.swing === null || typeof data.swing === 'number') state.swing = data.swing;
   if (data.mode === 'simple' || data.mode === 'studio') state.mode = data.mode;

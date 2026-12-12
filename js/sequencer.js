@@ -1,5 +1,12 @@
 const LOOKAHEAD = 0.1;   // seconds of audio scheduled in advance
 const TICK_MS = 25;      // how often the scheduler wakes up
+// A step this far behind the clock is skipped, not played. When the main
+// thread stalls (a hidden tab's throttled timer, a long GC) every missed
+// step would otherwise be scheduled in the past and fire at once.
+const MAX_LATE = 0.08;
+// Visual events older than this are dropped. requestAnimationFrame stops
+// while the page is hidden, and the backlog would replay all at once.
+const STALE_VISUAL = 1;
 const NUM_BANKS = 4;
 const SWING_MAX = 0.62;  // at swing 1.0 an offbeat sits 62% of the way to the next step
 
@@ -76,6 +83,17 @@ class Sequencer {
 
   setBpm(bpm) {
     this.bpm = Math.max(40, Math.min(200, bpm));
+    // The next step keeps its slot; re-derive where this loop "started" at
+    // the new tempo, or stepForTime() maps recorded hits to the wrong step
+    // until the loop wraps (and a pack change mid-loop changes tempo).
+    if (this.isPlaying) {
+      this._anchor = this._nextStepTime - this.currentStep * this.stepDuration();
+    }
+  }
+
+  /** Audio time of step 0 of the loop currently playing. */
+  get loopStart() {
+    return this._anchor;
   }
 
   setSwing(amount) {
@@ -322,22 +340,39 @@ class Sequencer {
     }
   }
 
+  /** Step 0 of a new loop: move the anchor and take any queued bank. */
+  _loopTop(time) {
+    this._anchor = time;
+    if (this.queuedBank >= 0) {
+      this.bank = this.queuedBank;
+      this.queuedBank = -1;
+      this.onBank?.(this.bank);
+    }
+  }
+
   _schedule() {
-    const horizon = this.ctx.currentTime + LOOKAHEAD;
+    const now = this.ctx.currentTime;
+    const horizon = now + LOOKAHEAD;
+
+    // Nobody is drawing (hidden page): keep the backlog from growing forever.
+    if (this._queue.length && this._queue[0].time < now - STALE_VISUAL) {
+      this._queue = this._queue.filter(e => e.time >= now - STALE_VISUAL);
+    }
 
     if (this.isPlaying) {
+      // Fell behind: jump to the grid slot that is still ahead, in phase,
+      // rather than firing every missed step in one burst.
+      while (this._nextStepTime < now - MAX_LATE) {
+        if (this.currentStep === 0) this._loopTop(this._nextStepTime);
+        this._nextStepTime += this.stepDuration();
+        this.currentStep = (this.currentStep + 1) % this.numSteps;
+      }
+
       while (this._nextStepTime < horizon) {
         const step = this.currentStep;
         const straight = this._nextStepTime;
 
-        if (step === 0) {
-          this._anchor = straight;
-          if (this.queuedBank >= 0) {
-            this.bank = this.queuedBank;
-            this.queuedBank = -1;
-            this.onBank?.(this.bank);
-          }
-        }
+        if (step === 0) this._loopTop(straight);
 
         const time = straight + this.swingOffset(step);
         const fired = [];
